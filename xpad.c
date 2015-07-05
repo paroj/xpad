@@ -27,6 +27,7 @@
  *  - Pekka Pöyry (quantus) - Xbox One controller reverse-engineering
  */
 
+// #define DEBUG
 #include <linux/bits.h>
 #include <linux/kernel.h>
 #include <linux/input.h>
