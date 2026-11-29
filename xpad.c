@@ -55,6 +55,23 @@
 #define ABS_PROFILE ABS_MISC
 #endif
 
+// BTN_GRIP* was added in 6.17
+#ifndef BTN_GRIPL
+#define BTN_GRIPL	0x224
+#define BTN_GRIPR	0x225
+#define BTN_GRIPL2	0x226
+#define BTN_GRIPR2	0x227
+#endif
+
+// kzalloc_obj() and kmalloc_obj() were added in 7.0; only the default-GFP
+// form is used by this driver
+#ifndef kzalloc_obj
+#define kzalloc_obj(VAR_OR_TYPE) kzalloc(sizeof(VAR_OR_TYPE), GFP_KERNEL)
+#endif
+#ifndef kmalloc_obj
+#define kmalloc_obj(VAR_OR_TYPE) kmalloc(sizeof(VAR_OR_TYPE), GFP_KERNEL)
+#endif
+
 #define XPAD_PKT_LEN 64
 
 /* The Guitar Hero Live (GHL) Xbox One dongles require a poke 
