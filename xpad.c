@@ -2209,7 +2209,8 @@ static int xpad_suspend(struct usb_interface *intf, pm_message_t message)
 			xpad360w_poweroff_controller(xpad);
 	} else {
 		guard(mutex)(&input->mutex);
-		if (input->users)
+
+		if (input_device_enabled(input))
 			xpad_stop_input(xpad);
 	}
 
