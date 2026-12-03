@@ -829,6 +829,7 @@ struct usb_xpad {
 	struct usb_interface *intf;	/* usb interface */
 
 	bool pad_present;
+	char pad_serial[9];		/* hex ID of the connected 360W pad */
 	bool input_created;
 
 	struct urb *irq_in;		/* urb for interrupt in report */
@@ -849,6 +850,9 @@ struct usb_xpad {
 
 #if defined(CONFIG_JOYSTICK_XPAD_LEDS)
 	struct xpad_led *led;
+#endif
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+	struct xpad_battery *battery;
 #endif
 
 	char phys[64];			/* physical device path */
@@ -873,6 +877,7 @@ static void xpad_deinit_input(struct usb_xpad *xpad);
 static int xpad_start_input(struct usb_xpad *xpad);
 static void xpadone_ack_mode_report(struct usb_xpad *xpad, u8 seq_num);
 static void xpad360w_poweroff_controller(struct usb_xpad *xpad);
+static void xpad360w_battery_packet(struct usb_xpad *xpad, unsigned char *data);
 
 /*
  *	ghl_magic_poke_cb
@@ -1147,6 +1152,8 @@ static void xpad_presence_work(struct work_struct *work)
  * 01.7 - Controller present
  * 01.6 - Headset present
  * 01.1 - Pad state (Bytes 4+) valid
+ * 01.0-3 - 0x00: State packet, carries the battery status (see
+ *                xpad360w_battery_packet())
  *
  */
 static void xpad360w_process_packet(struct usb_xpad *xpad, u16 cmd, unsigned char *data)
@@ -1164,14 +1171,27 @@ static void xpad360w_process_packet(struct usb_xpad *xpad, u16 cmd, unsigned cha
 		}
 	}
 
-	/* Valid pad data */
-	if (data[1] != 0x1)
+	/* Link report, the pad's ID is in bytes 10-13 (byte 5 is always 0xcc) */
+	if (data[1] == 0x0f && data[5] == 0xcc)
+		snprintf(xpad->pad_serial, sizeof(xpad->pad_serial),
+			 "%02x%02x%02x%02x", data[10], data[11], data[12], data[13]);
+
+	/* Valid pad data or state packet */
+	if (data[1] > 0x1)
 		return;
 
+	/*
+	 * The input device (and the battery, which is registered before it)
+	 * is only guaranteed to exist while x360w_dev is set.
+	 */
 	rcu_read_lock();
 	dev = rcu_dereference(xpad->x360w_dev);
-	if (dev)
-		xpad360_process_packet(xpad, dev, cmd, &data[4]);
+	if (dev) {
+		if (data[1] == 0x1)
+			xpad360_process_packet(xpad, dev, cmd, &data[4]);
+		else
+			xpad360w_battery_packet(xpad, data);
+	}
 	rcu_read_unlock();
 }
 
@@ -2094,6 +2114,224 @@ static int xpad_led_probe(struct usb_xpad *xpad) { return 0; }
 static void xpad_led_disconnect(struct usb_xpad *xpad) { }
 #endif
 
+#if IS_ENABLED(CONFIG_POWER_SUPPLY)
+#include <linux/power_supply.h>
+
+static DEFINE_IDA(xpad_battery_pad_seq);
+
+/* Indexed by the raw level reported by the receiver, 4 means unknown */
+static const u8 xpad360w_battery_levels[] = {
+	POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL,
+	POWER_SUPPLY_CAPACITY_LEVEL_LOW,
+	POWER_SUPPLY_CAPACITY_LEVEL_NORMAL,
+	POWER_SUPPLY_CAPACITY_LEVEL_FULL,
+	POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN,
+};
+
+/*
+ * Poll interval for requesting a battery status update. This mirrors
+ * the interval Windows itself uses to keep wireless controllers'
+ * battery/connection status up to date, so it should not introduce
+ * any behavior beyond what the stock driver already does to the pad.
+ */
+#define XPAD360W_BATTERY_POLL_INTERVAL	msecs_to_jiffies(4000)
+
+struct xpad_battery {
+	char name[24];
+	struct usb_xpad *xpad;
+	struct power_supply *psy;
+	struct power_supply_desc psy_desc;
+	struct delayed_work poll_work;
+	int pad_nr;
+	u8 level;
+};
+
+static void xpad360w_request_battery(struct usb_xpad *xpad)
+{
+	struct xpad_output_packet *packet =
+			&xpad->out_packets[XPAD_OUT_CMD_IDX];
+
+	unsigned long flags;
+
+	spin_lock_irqsave(&xpad->odata_lock, flags);
+
+	/* "Battery status" request, answered by a state packet */
+	memset(packet->data, 0, 12);
+	packet->data[3] = 0x40;
+	packet->len = 12;
+	packet->pending = true;
+
+	xpad_try_sending_next_out_packet(xpad);
+
+	spin_unlock_irqrestore(&xpad->odata_lock, flags);
+}
+
+static void xpad360w_battery_poll_work(struct work_struct *work)
+{
+	struct xpad_battery *battery =
+		container_of(work, struct xpad_battery, poll_work.work);
+	struct usb_xpad *xpad = battery->xpad;
+
+	if (xpad->pad_present)
+		xpad360w_request_battery(xpad);
+
+	schedule_delayed_work(&battery->poll_work,
+			      XPAD360W_BATTERY_POLL_INTERVAL);
+}
+
+/*
+ * xpad360w_battery_packet
+ *
+ * Parses the state packet, sent in reply to the battery status request.
+ * Only valid while the battery is registered (see xpad360w_process_packet()).
+ *
+ * Byte.Bit
+ * 03.4-7 - Always 0x1, packet is ignored otherwise
+ * 04.6-7 - Battery level: 0 empty, 1 low, 2 medium, 3 full
+ */
+static void xpad360w_battery_packet(struct usb_xpad *xpad, unsigned char *data)
+{
+	struct xpad_battery *battery = xpad->battery;
+	u8 level = data[4] >> 6;
+
+	if ((data[3] & 0xf0) != 0x10)
+		return;
+
+	if (battery->level != level) {
+		WRITE_ONCE(battery->level, level);
+		power_supply_changed(battery->psy);
+	}
+}
+
+static int xpad360w_battery_get_property(struct power_supply *psy,
+				enum power_supply_property psp,
+				union power_supply_propval *val)
+{
+	struct xpad_battery *battery = power_supply_get_drvdata(psy);
+	struct usb_xpad *xpad = battery->xpad;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_PRESENT:
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = xpad->pad_present;
+		break;
+
+	case POWER_SUPPLY_PROP_STATUS:
+		val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		break;
+
+	case POWER_SUPPLY_PROP_SCOPE:
+		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
+		break;
+
+	case POWER_SUPPLY_PROP_SERIAL_NUMBER:
+		if (!xpad->pad_serial[0])
+			return -ENODATA;
+		val->strval = xpad->pad_serial;
+		break;
+
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "Xbox 360 Wireless Controller";
+		break;
+
+	case POWER_SUPPLY_PROP_MANUFACTURER:
+		val->strval = "Microsoft";
+		break;
+
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		val->intval = xpad360w_battery_levels[READ_ONCE(battery->level)];
+		break;
+
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static enum power_supply_property xpad360w_battery_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_SCOPE,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_SERIAL_NUMBER,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+};
+
+static int xpad_battery_probe(struct usb_xpad *xpad)
+{
+	struct xpad_battery *battery;
+	struct power_supply_config psy_cfg = {};
+	int error;
+
+	if (xpad->xtype != XTYPE_XBOX360W)
+		return 0;
+
+	xpad->battery = battery = kzalloc_obj(*battery);
+	if (!battery)
+		return -ENOMEM;
+
+	battery->xpad = xpad;
+	battery->level = ARRAY_SIZE(xpad360w_battery_levels) - 1;
+
+	battery->pad_nr = ida_alloc(&xpad_battery_pad_seq, GFP_KERNEL);
+	if (battery->pad_nr < 0) {
+		error = battery->pad_nr;
+		goto err_free_mem;
+	}
+
+	snprintf(battery->name, sizeof(battery->name), "xpad_battery%d",
+		 battery->pad_nr);
+
+	battery->psy_desc.name = battery->name;
+	battery->psy_desc.type = POWER_SUPPLY_TYPE_BATTERY;
+	battery->psy_desc.properties = xpad360w_battery_props;
+	battery->psy_desc.num_properties = ARRAY_SIZE(xpad360w_battery_props);
+	battery->psy_desc.get_property = xpad360w_battery_get_property;
+
+	psy_cfg.drv_data = battery;
+
+	battery->psy = power_supply_register(&xpad->udev->dev,
+					     &battery->psy_desc, &psy_cfg);
+	if (IS_ERR(battery->psy)) {
+		error = PTR_ERR(battery->psy);
+		goto err_free_id;
+	}
+
+	INIT_DELAYED_WORK(&battery->poll_work, xpad360w_battery_poll_work);
+	schedule_delayed_work(&battery->poll_work,
+			      XPAD360W_BATTERY_POLL_INTERVAL);
+
+	return 0;
+
+err_free_id:
+	ida_free(&xpad_battery_pad_seq, battery->pad_nr);
+err_free_mem:
+	kfree(battery);
+	xpad->battery = NULL;
+	return error;
+}
+
+static void xpad_battery_disconnect(struct usb_xpad *xpad)
+{
+	struct xpad_battery *battery = xpad->battery;
+
+	if (battery) {
+		cancel_delayed_work_sync(&battery->poll_work);
+		power_supply_unregister(battery->psy);
+		ida_free(&xpad_battery_pad_seq, battery->pad_nr);
+		kfree(battery);
+		xpad->battery = NULL;
+	}
+}
+#else
+static int xpad_battery_probe(struct usb_xpad *xpad) { return 0; }
+static void xpad_battery_disconnect(struct usb_xpad *xpad) { }
+static void xpad360w_battery_packet(struct usb_xpad *xpad, unsigned char *data) { }
+#endif
+
 static int xpad_start_input(struct usb_xpad *xpad)
 {
 	int error;
@@ -2273,6 +2511,7 @@ static void xpad_deinit_input(struct usb_xpad *xpad)
 	if (xpad->input_created) {
 		xpad->input_created = false;
 		xpad_led_disconnect(xpad);
+		xpad_battery_disconnect(xpad);
 		input_unregister_device(xpad->dev);
 	}
 }
@@ -2372,13 +2611,19 @@ static int xpad_init_input(struct usb_xpad *xpad)
 	if (error)
 		goto err_destroy_ff;
 
-	error = input_register_device(xpad->dev);
+	error = xpad_battery_probe(xpad);
 	if (error)
 		goto err_disconnect_led;
+
+	error = input_register_device(xpad->dev);
+	if (error)
+		goto err_disconnect_battery;
 
 	xpad->input_created = true;
 	return 0;
 
+err_disconnect_battery:
+	xpad_battery_disconnect(xpad);
 err_disconnect_led:
 	xpad_led_disconnect(xpad);
 err_destroy_ff:
