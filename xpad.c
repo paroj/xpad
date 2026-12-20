@@ -99,6 +99,7 @@
 #define XTYPE_XBOX360W    2
 #define XTYPE_XBOXONE     3
 #define XTYPE_UNKNOWN     4
+#define XTYPE_IGNORE      5
 
 /* Send power-off packet to xpad360w after holding the mode button for this many
  * seconds
@@ -162,6 +163,8 @@ static const struct xpad_device {
 	{ 0x044f, 0x0f07, "Thrustmaster, Inc. Controller", 0, XTYPE_XBOX },
 	{ 0x044f, 0x0f10, "Thrustmaster Modena GT Wheel", 0, XTYPE_XBOX },
 	{ 0x044f, 0xb326, "Thrustmaster Gamepad GP XID", 0, XTYPE_XBOX360 },
+	{ 0x044f, 0xb67e, "Thrustmaster TMX GIP Racing Wheel", 0, XTYPE_IGNORE },
+	{ 0x044f, 0xb69c, "Thrustmaster T128X GIP Racing Wheel", 0, XTYPE_IGNORE },
 	{ 0x044f, 0xd01e, "ThrustMaster, Inc. ESWAP X 2 ELDEN RING EDITION", 0, XTYPE_XBOXONE },
 	{ 0x045e, 0x0202, "Microsoft X-Box pad v1 (US)", 0, XTYPE_XBOX },
 	{ 0x045e, 0x0285, "Microsoft X-Box pad (Japan)", 0, XTYPE_XBOX },
@@ -2403,6 +2406,9 @@ static int xpad_probe(struct usb_interface *intf, const struct usb_device_id *id
 		    (le16_to_cpu(udev->descriptor.idProduct) == xpad_device[i].idProduct))
 			break;
 	}
+
+	if (xpad_device[i].xtype == XTYPE_IGNORE)
+		return -ENODEV;
 
 	xpad = kzalloc_obj(*xpad);
 	if (!xpad)
