@@ -46,7 +46,7 @@
 #endif
 
 // backward compatibility. from_timer is renamed to timer_container_of since 6.16.0
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,16,0)
+#ifndef timer_container_of
 #define timer_container_of from_timer
 #endif
 
