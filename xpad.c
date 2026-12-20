@@ -122,7 +122,7 @@
 
 static bool dpad_to_buttons;
 module_param(dpad_to_buttons, bool, S_IRUGO);
-MODULE_PARM_DESC(dpad_to_buttons, "Map D-PAD to buttons rather than axes for unknown pads");
+MODULE_PARM_DESC(dpad_to_buttons, "Map D-PAD to buttons rather than axes");
 
 static bool triggers_to_buttons;
 module_param(triggers_to_buttons, bool, S_IRUGO);
@@ -2448,13 +2448,14 @@ static int xpad_probe(struct usb_interface *intf, const struct usb_device_id *id
 			xpad->xtype = XTYPE_XBOX;
 		}
 
-		if (dpad_to_buttons)
-			xpad->mapping |= MAP_DPAD_TO_BUTTONS;
 		if (triggers_to_buttons)
 			xpad->mapping |= MAP_TRIGGERS_TO_BUTTONS;
 		if (sticks_to_null)
 			xpad->mapping |= MAP_STICKS_TO_NULL;
 	}
+
+	if (dpad_to_buttons)
+		xpad->mapping |= MAP_DPAD_TO_BUTTONS;
 
 	if (xpad->xtype == XTYPE_XBOXONE &&
 	    intf->cur_altsetting->desc.bInterfaceNumber != GIP_WIRED_INTF_DATA) {
